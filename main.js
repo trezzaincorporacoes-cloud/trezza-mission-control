@@ -1,4 +1,4 @@
-const {Plugin, Platform, Notice, requestUrl, TFile} = require('obsidian')
+const {Plugin, PluginSettingTab, Modal, Platform, Notice, requestUrl, TFile} = require('obsidian')
 const endpoint = 'https://api.airtable.com/v0/'
 const dir = 'TREZZA Agentes'
 const ctx='Contexto', status='Status', result='Resultado'
@@ -10,14 +10,144 @@ async function hash(s) {
 }
 const delay = ms=>new Promise(resolve=>setTimeout(resolve,ms))
 
+const destination=/^https:\/\/airtable\.com\/(app[A-Za-z0-9]{14})\/(tbl[A-Za-z0-9]{14})\/(?:viw[A-Za-z0-9]{14}\/)?(rec[A-Za-z0-9]{14})\/?(?:[?#].*)?$/
+const validName=name=>typeof name==='string' && /^[\p{L}\p{N} _—–()-]{1,100}\.md$/u.test(name)
+
+async function airtable(base,table,id,token,fields) {
+  const r=await requestUrl({
+    url:endpoint+base+'/'+table+'/'+id,throw:false,
+    headers:{Authorization:'Bearer '+token},method:fields?'PATCH':'GET',
+    ...(fields?{contentType:'application/json',body:JSON.stringify({fields:{Status:fields[status],Resultado:fields[result]}})}:{})
+  })
+  if (r.status!==200) throw new ConnectionError(r.status)
+  guard(r.json.id===id && r.json.fields)
+  return r.json.fields
+}
+class ConnectionError extends Error {
+  constructor(code) {
+    super(({401:'Token inválido ou expirado.',403:'Confira as permissões do token e a base selecionada.',
+      404:'Missão não encontrada. Confira o link e o acesso à base.',
+      429:'Limite do Airtable atingido. Tente novamente mais tarde.'})[code] || 'Airtable indisponível. Tente novamente.')
+  }
+}
+
+function renderSettings(container,plugin) {
+  container.empty()
+  const secrets=plugin.app.secretStorage
+  const box=container.createDiv({cls:'trezza-connect'})
+  box.createEl('h3',{text:'Conectar ao Airtable'})
+  if (!secrets) {
+    box.createEl('p',{text:'Atualize o Obsidian para a versão 1.11.4 ou superior.'})
+    return ()=>{}
+  }
+  const existing=()=>secrets.getSecret('trezza-destino')||''
+  const saved=()=>!!secrets.getSecret('trezza-airtable')
+  function field(label,type,placeholder) {
+    const wrap=box.createEl('label',{text:label})
+    const input=wrap.createEl('input',{attr:{type,placeholder,autocapitalize:'none',autocorrect:'off',autocomplete:'off',spellcheck:'false'}})
+    return input
+  }
+  const target=field('Link da missão de teste','url','Cole o link do registro no Airtable')
+  target.value=existing()
+  const token=field('Token pessoal do Airtable','password',saved()?'Salvo • deixe vazio para manter':'Cole o token aqui')
+  const help=box.createEl('p')
+  help.createEl('a',{text:'Criar token no Airtable',href:'https://airtable.com/create/tokens/new',attr:{target:'_blank',rel:'noopener noreferrer'}})
+  help.appendText(' · Limite à base desejada, com data.records:read e data.records:write. O token fica nos segredos do Obsidian, acessíveis a outros plugins.')
+  const info=box.createEl('p',{attr:{role:'status','aria-live':'polite'}})
+  info.textContent=existing() && saved()?'Configuração salva.':'O teste apenas lê a missão. Nenhuma nota será alterada.'
+  const save=box.createEl('button',{text:'Testar e salvar',cls:'mod-cta'})
+  const run=box.createEl('button',{text:'Consultar missão autorizada'})
+  const clear=box.createEl('button',{text:'Desconectar'})
+  let closed=false, pending=false, dirty=false
+  function refresh() {
+    target.disabled=token.disabled=save.disabled=pending
+    clear.disabled=pending || !(existing() || saved())
+    run.disabled=pending || dirty || !existing() || !saved()
+  }
+  target.oninput=token.oninput=()=>{dirty=true;refresh()}
+  refresh()
+  save.onclick=async()=>{
+    if (pending || plugin.busy) {info.textContent='Aguarde o fim da consulta.';return}
+    const match=destination.exec(target.value.trim())
+    if (!match) {info.textContent='Cole o link completo do registro, não o da tabela.';return}
+    const [,base,table,id]=match
+    const value=token.value.trim() || secrets.getSecret('trezza-airtable')
+    if (!value || !/^pat[A-Za-z0-9._-]+$/.test(value)) {info.textContent='Cole um token pessoal válido do Airtable.';return}
+    pending=plugin.configuring=true
+    refresh()
+    info.textContent='Verificando acesso à missão…'
+    try {
+      const row=await airtable(base,table,id,value)
+      if (closed || plugin.stopped) return
+      let job
+      try {job=JSON.parse(row[ctx])} catch {}
+      if (row.Origem!=='ChatGPT' || row.Responsável!=='Tecnologia' ||
+          job?.protocol!=='trezza-notes-v1' || job.op!=='test' || !validName(job.name)) {
+        info.textContent='Registro incompatível. Use a missão de teste do plugin.'
+        return
+      }
+      const canonical='https://airtable.com/'+base+'/'+table+'/'+id
+      const changes={'trezza-airtable':value,'trezza-nota':job.name,'trezza-destino':canonical}
+      if (existing()!==canonical && secrets.getSecret('trezza-missao')) changes['trezza-missao']=''
+      const previous=Object.keys(changes).map(k=>[k,secrets.getSecret(k)||''])
+      try {
+        for (const [k,v] of Object.entries(changes)) secrets.setSecret(k,v)
+        for (const [k,v] of Object.entries(changes)) guard((secrets.getSecret(k)||'')===v)
+      } catch {
+        for (const [k,v] of previous) secrets.setSecret(k,v)
+        info.textContent='Não foi possível salvar nos segredos do Obsidian.'
+        return
+      }
+      target.value=canonical
+      token.placeholder='Salvo • deixe vazio para manter'
+      dirty=false
+      info.textContent='Leitura confirmada. Toque em Consultar missão autorizada para executar.'
+    } catch (e) {
+      info.textContent=e instanceof ConnectionError?e.message:'Conexão não confirmada. Verifique a internet e tente novamente.'
+    } finally {
+      token.value=''
+      pending=plugin.configuring=false
+      if (!closed) refresh()
+    }
+  }
+  run.onclick=()=>plugin.run()
+  clear.onclick=()=>{
+    if (plugin.busy || pending) {info.textContent='Aguarde o fim da consulta.';return}
+    try {
+      for (const key of ['trezza-destino','trezza-airtable','trezza-nota','trezza-missao']) {
+        if (secrets.getSecret(key)) secrets.setSecret(key,'')
+      }
+      target.value=token.value=''
+      token.placeholder='Cole o token aqui'
+      info.textContent='Desconectado. Para revogar o token, acesse o Airtable.'
+      refresh()
+    } catch {info.textContent='Confira os segredos do Obsidian e revogue o token no Airtable.'}
+  }
+  return ()=>{closed=true;token.value=''}
+}
+
+class ConnectionTab extends PluginSettingTab {
+  constructor(plugin) {super(plugin.app,plugin);this.owner=plugin}
+  display() {this.cleanup?.();this.cleanup=renderSettings(this.containerEl,this.owner)}
+  hide() {this.cleanup?.()}
+}
+class ConnectionModal extends Modal {
+  constructor(plugin) {super(plugin.app);this.owner=plugin}
+  onOpen() {this.cleanup=renderSettings(this.contentEl,this.owner)}
+  onClose() {this.cleanup?.();this.contentEl.empty()}
+}
+
 module.exports = class Trezza extends Plugin {
   onload() {
+    this.stopped=false
+    this.addSettingTab(new ConnectionTab(this))
+    this.addCommand({id:'configure',name:'Configurar Airtable',callback:()=>new ConnectionModal(this).open()})
     if (!Platform.isIosApp || !this.app.secretStorage) return
     this.app.workspace.onLayoutReady(()=>{
       if (this.stopped) return
-      this.run()
+      if (this.app.secretStorage.getSecret('trezza-destino')) this.run()
       this.registerDomEvent(document,'visibilitychange',()=>{
-        if (!document.hidden && Date.now()-this.last > 3600000) this.run()
+        if (!document.hidden && this.app.secretStorage.getSecret('trezza-destino') && Date.now()-this.last > 3600000) this.run()
       })
       this.registerEvent(this.app.vault.on('modify',file=>{
         if (file.path !== dir+'/'+this.app.secretStorage.getSecret('trezza-nota')) return
@@ -29,37 +159,28 @@ module.exports = class Trezza extends Plugin {
   }
   onunload() { this.stopped=true; clearTimeout(this.timer) }
   async run() {
-    if (this.busy || this.stopped) return
+    if (!Platform.isIosApp || this.busy || this.configuring || this.stopped) return
     this.busy=true
     this.last=Date.now()
     try {
       const secrets=this.app.secretStorage
       const target=secrets.getSecret('trezza-destino')
-      if (!target) { new Notice('TREZZA · Instalado. Configure o destino local para conectar.'); return }
-      const match=/^https:\/\/airtable\.com\/(app[A-Za-z0-9]{14})\/(tbl[A-Za-z0-9]{14})\/(rec[A-Za-z0-9]{14})$/.exec(target.trim())
+      if (!target) { new ConnectionModal(this).open(); return }
+      const match=destination.exec(target.trim())
       guard(match)
       const [,base,table,testId]=match
-      const url=endpoint+base+'/'+table+'/'
       const token=secrets.getSecret('trezza-airtable')
-      if (!token) { new Notice('TREZZA · Credencial local ausente.'); return }
+      if (!token) { new ConnectionModal(this).open(); return }
       // Outras missões exigem autorização local vinculada ao hash do contexto.
       const grant=secrets.getSecret('trezza-missao') || testId
       const [id,digest]=grant.split(':')
       guard(/^rec[A-Za-z0-9]{14}$/.test(id))
       const api=async fields=>{
         guard(!this.stopped)
-        const r=await requestUrl({
-          url:url+id,
-          headers:{Authorization:'Bearer '+token},method:fields?'PATCH':'GET',
-          ...(fields?{contentType:'application/json',body:JSON.stringify({fields:{Status:fields[status],Resultado:fields[result]}})}:{})
-        })
-        guard(r.status===200 && r.json.id===id)
-        const f=r.json.fields
-        return {[ctx]:f.Contexto,[status]:f.Status,[result]:f.Resultado,
-          Origem:f.Origem,Responsável:f['Responsável']}
+        return airtable(base,table,id,token,fields)
       }
       const row=await api()
-      if (!allowed.has(row[status])) return
+      if (!allowed.has(row[status])) { new Notice('TREZZA · Missão sem execução pendente.'); return }
       guard(row.Origem==='ChatGPT' && row.Responsável==='Tecnologia')
       const job=JSON.parse(row[ctx])
       const testName=secrets.getSecret('trezza-nota')
@@ -68,7 +189,7 @@ module.exports = class Trezza extends Plugin {
       else guard(job.op!=='test' && job.name!==testName && digest===await hash(row[ctx]))
       guard(!this.stopped)
       const [next,message]=await this.execute(id,job,row[status],base,table)
-      if (row[status]===next && row[result]===message) return
+      if (row[status]===next && row[result]===message) {new Notice('TREZZA · Sem alteração na nota.');return}
       await delay(300)
       const current=await api()
       for (const key of [ctx,status,result,'Origem','Responsável']) guard(current[key]===row[key])
@@ -76,13 +197,14 @@ module.exports = class Trezza extends Plugin {
       const saved=await api({[status]:next,[result]:message})
       guard(saved[status]===next && saved[result]===message)
       new Notice('TREZZA · Resultado registrado para conferência.')
-    } catch {
+    } catch (e) {
+      if (e instanceof ConnectionError) {new Notice(e.message);return}
       new Notice('TREZZA · Operação não confirmada. Confira a nota, a missão e o acesso.')
     } finally { this.busy=false }
   }
   async execute(id,job,phase,base,table) {
     const v=this.app.vault
-    guard(typeof job.name==='string' && /^[\p{L}\p{N} _—–()-]{1,100}\.md$/u.test(job.name))
+    guard(validName(job.name))
     const path=dir+'/'+job.name
     const marker='<!-- trezza:'+await hash(id)+' -->'
     if (!v.getAbstractFileByPath(dir) && ['test','create'].includes(job.op)) await v.createFolder(dir)
