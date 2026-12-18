@@ -1,0 +1,29 @@
+name: Verify and publish 0.2.0
+on:
+  push:
+    branches: [release-tools-0.2.0]
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Verify tag and release files
+        run: |
+          set -eu
+          git clone -q --branch 0.2.0 --depth 1 https://github.com/trezzaincorporacoes-cloud/trezza-mission-control.git plugin
+          cd plugin
+          test "$(git rev-parse HEAD)" = 79644dbc89e2d46f3d2e734efd3616654ce6e66d
+          node --check main.js
+          test "$(jq -r .version manifest.json)" = 0.2.0
+      - name: Publish verified files only
+        working-directory: plugin
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          test "$(gh api repos/trezzaincorporacoes-cloud/trezza-mission-control/releases/488297685 --jq .draft)" = true
+          gh release upload 0.2.0 main.js manifest.json styles.css
+          test "$(gh release view 0.2.0 --json assets --jq '.assets | length')" = 3
+          gh release edit 0.2.0 --draft=false --latest
