@@ -4,3 +4,4 @@
 .trezza-connect button { min-height:44px; height:auto; white-space:normal; }
 .trezza-connect p { margin:0; color:var(--text-muted); overflow-wrap:anywhere; }
 .trezza-connect [role=status] { color:var(--text-normal); }
+.trezza-report { white-space:pre-line; overflow-wrap:anywhere; user-select:text; -webkit-user-select:text; }

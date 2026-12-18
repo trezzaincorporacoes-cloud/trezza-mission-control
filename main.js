@@ -13,24 +13,89 @@ const delay = ms=>new Promise(resolve=>setTimeout(resolve,ms))
 const destination=/^https:\/\/airtable\.com\/(app[A-Za-z0-9]{14})\/(tbl[A-Za-z0-9]{14})\/(?:viw[A-Za-z0-9]{14}\/)?(rec[A-Za-z0-9]{14})\/?(?:[?#].*)?$/
 const validName=name=>typeof name==='string' && /^[\p{L}\p{N} _—–()-]{1,100}\.md$/u.test(name)
 
-async function airtable(base,table,id,token,fields) {
-  const r=await requestUrl({
-    url:endpoint+base+'/'+table+'/'+id,throw:false,
-    headers:{Authorization:'Bearer '+token},method:fields?'PATCH':'GET',
-    ...(fields?{contentType:'application/json',body:JSON.stringify({fields:{Status:fields[status],Resultado:fields[result]}})}:{})
-  })
-  if (r.status!==200) throw new ConnectionError(r.status)
+// Não incluir corpo bruto, URLs, cabeçalhos ou conteúdo de notas no diagnóstico.
+const safeTypes=new Set([
+  'INVALID_PERMISSIONS_OR_MODEL_NOT_FOUND','INVALID_PERMISSIONS','INSUFFICIENT_PERMISSIONS',
+  'INVALID_PERMISSIONS_FOR_FIELD','INVALID_PERMISSIONS_FOR_TABLE','INVALID_PERMISSIONS_FOR_RECORD',
+  'AUTHENTICATION_REQUIRED','INVALID_AUTHENTICATION_TOKEN','NOT_AUTHORIZED','FORBIDDEN','NOT_FOUND',
+  'INVALID_REQUEST_UNKNOWN','INVALID_REQUEST_BODY','INVALID_VALUE_FOR_COLUMN','UNKNOWN_FIELD_NAME',
+  'INVALID_MULTIPLE_CHOICE_OPTIONS','INVALID_RECORDS','INVALID_RECORD_ID','INVALID_CELL_VALUE',
+  'INVALID_FIELD_NAME','INVALID_REQUEST','RATE_LIMIT_REACHED','PUBLIC_API_BILLING_LIMIT_EXCEEDED',
+  'INVALID_COLUMN_VALUE','SERVER_ERROR','MODEL_NOT_FOUND','FIELD_NOT_WRITABLE'
+])
+const safeMessages=new Set([
+  'Invalid permissions, or the requested model was not found. Check that both your user and your token have the required permissions, and that the model names and/or ids are correct.',
+  'Invalid permissions, or the requested model was not found.',
+  'You do not have permission to update records in this table.',
+  'You do not have permission to perform this operation',
+  'You are not authorized to perform this operation',
+  'Authentication required','Forbidden','Not Found'
+])
+function safeResponse(response) {
+  let error
+  try {error=response.json?.error} catch {}
+  const type=typeof error==='string'?error:error?.type
+  const message=error?.message
+  const parts=[]
+  if (safeTypes.has(type)) parts.push('error.type = '+type)
+  if (safeMessages.has(message)) parts.push('error.message = '+message)
+  if (typeof message==='string' && !safeMessages.has(message)) {
+    for (const name of [status,result]) {
+      if (message.includes('"'+name+'"') || message.includes("'"+name+"'"))
+        parts.push('Campo citado pela API: '+name)
+    }
+  }
+  return parts.join('\n') || 'Resposta sem detalhe público reconhecido.'
+}
+
+class ConnectionError extends Error {
+  constructor(response,stage,fields) {
+    const method=fields?'PATCH':'GET'
+    const code=response?.status
+    const label=code?'HTTP '+code:'sem resposta HTTP'
+    const hint=({
+      401:'O Airtable recusou a autenticação.',
+      403:fields?'Escrita recusada. Verifique as regras de edição da tabela e dos campos.':'Leitura recusada para este registro.',
+      404:'Registro não encontrado ou indisponível.',
+      422:'O Airtable recusou o formato ou o valor de um campo.',
+      429:'Limite do Airtable atingido. Aguarde antes de tentar novamente.'
+    })[code] || 'Operação não confirmada. Consulte o diagnóstico.'
+    super(method+' · '+label+' · '+stage+'. '+hint)
+    this.report=[this.message,fields?'Campos enviados: '+Object.keys(fields).join(', '):'',
+      response?safeResponse(response):'Falha de transporte. Não há código HTTP disponível.',
+      stage==='Escrita'||stage==='Releitura'?'Etapa local concluída. A confirmação no Airtable está pendente.':''
+    ].filter(Boolean).join('\n')
+  }
+}
+async function airtable(base,table,id,token,fields,stage='Teste de conexão') {
+  const method=fields?'PATCH':'GET'
+  if (fields) {
+    guard(Object.keys(fields).length>0 && Object.keys(fields).every(k=>k===status || k===result))
+    if (status in fields) guard(['Em execução','Aguardando aprovação'].includes(fields[status]))
+    if (result in fields) guard(typeof fields[result]==='string')
+  }
+  let r
+  try {
+    r=await requestUrl({
+      url:endpoint+base+'/'+table+'/'+id,throw:false,method,
+      headers:{Authorization:'Bearer '+token,Accept:'application/json',
+        ...(fields?{'Content-Type':'application/json'}:{})},
+      ...(fields?{contentType:'application/json',body:JSON.stringify({fields})}:{})
+    })
+  } catch {throw new ConnectionError(null,stage,fields)}
+  if (r.status!==200) throw new ConnectionError(r,stage,fields)
   guard(r.json.id===id && r.json.fields)
   return r.json.fields
 }
-class ConnectionError extends Error {
-  constructor(code) {
-    super(({401:'Token inválido ou expirado.',403:'Confira as permissões do token e a base selecionada.',
-      404:'Missão não encontrada. Confira o link e o acesso à base.',
-      429:'Limite do Airtable atingido. Tente novamente mais tarde.'})[code] || 'Airtable indisponível. Tente novamente.')
-  }
-}
 
+class DiagnosticModal extends Modal {
+  constructor(plugin) {super(plugin.app);this.owner=plugin}
+  onOpen() {
+    this.contentEl.createEl('h3',{text:'Diagnóstico do Airtable'})
+    this.contentEl.createEl('p',{cls:'trezza-report',text:this.owner.lastReport||'Nenhuma falha registrada nesta sessão.'})
+  }
+  onClose() {this.contentEl.empty()}
+}
 function renderSettings(container,plugin) {
   container.empty()
   const secrets=plugin.app.secretStorage
@@ -58,6 +123,8 @@ function renderSettings(container,plugin) {
   const save=box.createEl('button',{text:'Testar e salvar',cls:'mod-cta'})
   const run=box.createEl('button',{text:'Consultar missão autorizada'})
   const clear=box.createEl('button',{text:'Desconectar'})
+  const diagnostic=box.createEl('button',{text:'Ver diagnóstico'})
+  diagnostic.onclick=()=>new DiagnosticModal(plugin).open()
   let closed=false, pending=false, dirty=false
   function refresh() {
     target.disabled=token.disabled=save.disabled=pending
@@ -103,6 +170,7 @@ function renderSettings(container,plugin) {
       dirty=false
       info.textContent='Leitura confirmada. Toque em Consultar missão autorizada para executar.'
     } catch (e) {
+      if (e instanceof ConnectionError) plugin.lastReport=e.report
       info.textContent=e instanceof ConnectionError?e.message:'Conexão não confirmada. Verifique a internet e tente novamente.'
     } finally {
       token.value=''
@@ -117,6 +185,7 @@ function renderSettings(container,plugin) {
       for (const key of ['trezza-destino','trezza-airtable','trezza-nota','trezza-missao']) {
         if (secrets.getSecret(key)) secrets.setSecret(key,'')
       }
+      plugin.lastReport=''
       target.value=token.value=''
       token.placeholder='Cole o token aqui'
       info.textContent='Desconectado. Para revogar o token, acesse o Airtable.'
@@ -140,6 +209,7 @@ class ConnectionModal extends Modal {
 module.exports = class Trezza extends Plugin {
   onload() {
     this.stopped=false
+    this.addCommand({id:'diagnostic',name:'Ver diagnóstico do Airtable',callback:()=>new DiagnosticModal(this).open()})
     this.addSettingTab(new ConnectionTab(this))
     this.addCommand({id:'configure',name:'Configurar Airtable',callback:()=>new ConnectionModal(this).open()})
     if (!Platform.isIosApp || !this.app.secretStorage) return
@@ -175,11 +245,11 @@ module.exports = class Trezza extends Plugin {
       const grant=secrets.getSecret('trezza-missao') || testId
       const [id,digest]=grant.split(':')
       guard(/^rec[A-Za-z0-9]{14}$/.test(id))
-      const api=async fields=>{
+      const api=async (stage,fields)=>{
         guard(!this.stopped)
-        return airtable(base,table,id,token,fields)
+        return airtable(base,table,id,token,fields,stage)
       }
-      const row=await api()
+      const row=await api('Leitura inicial')
       if (!allowed.has(row[status])) { new Notice('TREZZA · Missão sem execução pendente.'); return }
       guard(row.Origem==='ChatGPT' && row.Responsável==='Tecnologia')
       const job=JSON.parse(row[ctx])
@@ -191,14 +261,21 @@ module.exports = class Trezza extends Plugin {
       const [next,message]=await this.execute(id,job,row[status],base,table)
       if (row[status]===next && row[result]===message) {new Notice('TREZZA · Sem alteração na nota.');return}
       await delay(300)
-      const current=await api()
+      const current=await api('Releitura')
       for (const key of [ctx,status,result,'Origem','Responsável']) guard(current[key]===row[key])
-      await delay(300)
-      const saved=await api({[status]:next,[result]:message})
+      const changes={}
+      if (current[status]!==next) changes[status]=next
+      if (current[result]!==message) changes[result]=message
+      const saved=await api('Escrita',changes)
       guard(saved[status]===next && saved[result]===message)
+      this.lastReport=''
       new Notice('TREZZA · Resultado registrado para conferência.')
     } catch (e) {
-      if (e instanceof ConnectionError) {new Notice(e.message);return}
+      if (e instanceof ConnectionError) {
+        this.lastReport=e.report
+        new Notice(e.message+' Abra Ver diagnóstico.',10000)
+        return
+      }
       new Notice('TREZZA · Operação não confirmada. Confira a nota, a missão e o acesso.')
     } finally { this.busy=false }
   }

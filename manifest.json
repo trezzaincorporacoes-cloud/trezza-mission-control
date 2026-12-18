@@ -1,7 +1,7 @@
 {
   "id": "trezza-mission-control",
   "name": "TREZZA Mission Control",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "minAppVersion": "1.11.4",
   "description": "Processa uma solicitação autorizada por vez no iOS.",
   "author": "TREZZA",
