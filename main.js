@@ -102,10 +102,22 @@ async function roleFor(base,token) {
   return 'indisponível'
 }
 
+async function scopesFor(token) {
+  try {
+    const r=await requestUrl({url:endpoint+'meta/whoami',method:'GET',throw:false,
+      headers:{Authorization:'Bearer '+token,Accept:'application/json'}})
+    if (r.status===200 && Array.isArray(r.json.scopes)) {
+      return ['data.records:read','data.records:write'].map(scope=>
+        scope+' '+(r.json.scopes.includes(scope)?'presente':'ausente')).join(' · ')
+    }
+  } catch {}
+  return 'escopos não informados pela API'
+}
+
 async function probe(plugin) {
   if (plugin.busy || plugin.configuring || plugin.stopped) return 'Aguarde o fim da consulta.'
   plugin.busy=true
-  const lines=[]
+  const lines=['Teste individual · '+new Date().toISOString()]
   try {
     const secrets=plugin.app.secretStorage
     const target=secrets.getSecret('trezza-destino')
@@ -131,6 +143,8 @@ async function probe(plugin) {
       allowed.has(first[status]) && typeof first[result]==='string' && first[result].trim())
     lines.push('GET registro: HTTP 200')
     lines.push('Perfil na base: '+await roleFor(base,token))
+    unchanged()
+    lines.push(await scopesFor(token))
     const verify=row=>{
       unchanged()
       for (const key of [ctx,status,result,'Origem','Responsável']) guard(row[key]===first[key])
@@ -160,8 +174,8 @@ async function probe(plugin) {
   } catch (e) {
     lines.push(e instanceof ConnectionError?e.report:'Teste interrompido. Verifique a missão selecionada, o estado e possíveis edições simultâneas.')
   } finally {plugin.busy=false}
-  plugin.lastReport=lines.join('\n')
-  return plugin.lastReport
+  plugin.fieldReport=lines.join('\n')
+  return plugin.fieldReport
 }
 
 class ProbeModal extends Modal {
@@ -187,6 +201,8 @@ class DiagnosticModal extends Modal {
   constructor(plugin) {super(plugin.app);this.owner=plugin}
   onOpen() {
     this.contentEl.createEl('h3',{text:'Diagnóstico do Airtable'})
+    if (this.owner.fieldReport) this.contentEl.createEl('p',{cls:'trezza-report',text:this.owner.fieldReport})
+    this.contentEl.createEl('h4',{text:'Consulta da missão'})
     this.contentEl.createEl('p',{cls:'trezza-report',text:this.owner.lastReport||'Nenhuma falha registrada nesta sessão.'})
   }
   onClose() {this.contentEl.empty()}
@@ -222,11 +238,24 @@ function renderSettings(container,plugin) {
   diagnostic.onclick=()=>new DiagnosticModal(plugin).open()
   const checkAccess=box.createEl('button',{text:'Testar escrita por campo'})
   checkAccess.onclick=()=>new ProbeModal(plugin).open()
+  const qualify=box.createEl('button',{text:'Homologar no iPhone'})
+  box.createEl('p',{text:'Homologação da nota de teste existente. Faz backup antes de acrescentar um código aleatório, confirma no Airtable e, se houver recusa, testa cada campo com o valor atual. Pode gerar histórico e automações. Não edite durante o teste.'})
+  qualify.onclick=async()=>{
+    if(plugin.busy || pending || dirty || qualify.disabled) return
+    qualify.disabled=true
+    info.textContent='Homologando…'
+    try {
+      const outcome=await plugin.run(true)
+      info.textContent=outcome==='denied' ? await probe(plugin) :
+        outcome==='ok' ? 'Retorno confirmado por releitura do Airtable.' :
+        'Homologação interrompida ou sem missão pendente. Veja o diagnóstico.'
+    } finally {refresh()}
+  }
   let closed=false, pending=false, dirty=false
   function refresh() {
     target.disabled=token.disabled=save.disabled=pending
     clear.disabled=pending || !(existing() || saved())
-    checkAccess.disabled=run.disabled=pending || dirty || !existing() || !saved()
+    qualify.disabled=checkAccess.disabled=run.disabled=pending || dirty || !existing() || !saved()
   }
   target.oninput=token.oninput=()=>{dirty=true;refresh()}
   refresh()
@@ -262,6 +291,7 @@ function renderSettings(container,plugin) {
         info.textContent='Não foi possível salvar nos segredos do Obsidian.'
         return
       }
+      plugin.fieldReport=plugin.lastReport=''
       target.value=canonical
       token.placeholder='Salvo • deixe vazio para manter'
       dirty=false
@@ -282,7 +312,7 @@ function renderSettings(container,plugin) {
       for (const key of ['trezza-destino','trezza-airtable','trezza-nota','trezza-missao']) {
         if (secrets.getSecret(key)) secrets.setSecret(key,'')
       }
-      plugin.lastReport=''
+      plugin.fieldReport=plugin.lastReport=''
       target.value=token.value=''
       token.placeholder='Cole o token aqui'
       info.textContent='Desconectado. Para revogar o token, acesse o Airtable.'
@@ -326,7 +356,7 @@ module.exports = class Trezza extends Plugin {
     this.addCommand({id:'check',name:'Consultar missão autorizada',callback:()=>this.run()})
   }
   onunload() { this.stopped=true; clearTimeout(this.timer) }
-  async run() {
+  async run(qualify=false) {
     if (!Platform.isIosApp || this.busy || this.configuring || this.stopped) return
     this.busy=true
     this.last=Date.now()
@@ -341,10 +371,12 @@ module.exports = class Trezza extends Plugin {
       if (!token) { new ConnectionModal(this).open(); return }
       // Outras missões exigem autorização local vinculada ao hash do contexto.
       const grant=secrets.getSecret('trezza-missao') || testId
+      if (qualify) guard(grant===testId && !secrets.getSecret('trezza-missao'))
       const [id,digest]=grant.split(':')
       guard(/^rec[A-Za-z0-9]{14}$/.test(id))
       const api=async (stage,fields)=>{
-        guard(!this.stopped)
+        guard(!this.stopped && secrets.getSecret('trezza-airtable')===token &&
+          secrets.getSecret('trezza-destino')===target && (secrets.getSecret('trezza-missao')||testId)===grant)
         return airtable(base,table,id,token,fields,stage)
       }
       const row=await api('Leitura inicial')
@@ -356,7 +388,7 @@ module.exports = class Trezza extends Plugin {
       if (id===testId) guard(testName && job.op==='test' && job.name===testName)
       else guard(job.op!=='test' && job.name!==testName && digest===await hash(row[ctx]))
       guard(!this.stopped)
-      const [next,entry]=await this.execute(id,job,row[status],base,table)
+      const [next,entry]=await this.execute(id,job,row[status],base,table,qualify)
       const previous=row[result]??''
       guard(typeof previous==='string')
       const message=!previous ? entry :
@@ -371,22 +403,30 @@ module.exports = class Trezza extends Plugin {
       if (current[result]!==message) changes[result]=message
       const saved=await api('Escrita',changes)
       guard(saved[status]===next && saved[result]===message)
+      if (qualify) {
+        await delay(400)
+        const check=await api('Releitura')
+        guard(check[status]===next && check[result]===message && check[ctx]===row[ctx])
+      }
       this.lastReport=''
       new Notice('TREZZA · Resultado registrado para conferência.')
+      return 'ok'
     } catch (e) {
       if (e instanceof ConnectionError) {
-        this.lastReport=e.report
+        this.lastReport=e.report+' · '+new Date().toISOString()
         new Notice(e.message+' Abra Ver diagnóstico.',10000)
+        if (qualify && e.code===403 && e.report.includes('PATCH')) return 'denied'
         return
       }
       new Notice('TREZZA · Operação não confirmada. Confira a nota, a missão e o acesso.')
     } finally { this.busy=false }
   }
-  async execute(id,job,phase,base,table) {
+  async execute(id,job,phase,base,table,qualify=false) {
     const v=this.app.vault
     guard(validName(job.name))
     const path=dir+'/'+job.name
     const marker='<!-- trezza:'+await hash(id)+' -->'
+    if (qualify) guard(job.op==='test' && v.getAbstractFileByPath(path) instanceof TFile)
     if (!v.getAbstractFileByPath(dir) && ['test','create'].includes(job.op)) await v.createFolder(dir)
     let file=v.getAbstractFileByPath(path)
     if (job.op==='test' || job.op==='create') {
@@ -394,11 +434,21 @@ module.exports = class Trezza extends Plugin {
         '\nAcrescente uma linha RETORNO: seguida de um espaço e oito letras maiúsculas ou números inventados. Nunca use senha ou código de autenticação.\n':'')
       if (!file) { guard(phase==='Pendente' && !this.stopped); file=await v.create(path,body) }
       guard(file instanceof TFile && file.path===path)
-      const text=await v.read(file)
+      let text=await v.read(file)
       guard(text.startsWith(body))
+      if (qualify && text===body) {
+        const backup=dir+'/Backup '+(await hash(id)).slice(0,20)+'.md'
+        const copy=v.getAbstractFileByPath(backup) || await v.create(backup,text)
+        guard(copy instanceof TFile && await v.read(copy)===text && !this.stopped)
+        const code=Array.from(crypto.getRandomValues(new Uint8Array(4)),x=>x.toString(16).padStart(2,'0')).join('').toUpperCase()
+        const updated=text+'RETORNO: '+code+'\n'
+        await v.process(file,old=>{guard(!this.stopped && old===text);return updated})
+        text=await v.read(file)
+        guard(text===updated)
+      }
       if (job.op==='test') {
         const matches=[...text.matchAll(/^RETORNO: ([A-Z0-9]{8})\r?$/gm)]
-        guard(matches.length<=1)
+        guard(matches.length<=1 && (!qualify || matches.length===1))
         if (!matches.length) return ['Em execução','Nota local criada ou reencontrada no iOS. Aguardando linha de retorno.']
         return ['Aguardando aprovação','Retorno da nota de teste no iOS: '+matches[0][1]+'. Conferir no ChatGPT e verificar Sync.']
       }
