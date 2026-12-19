@@ -356,7 +356,12 @@ module.exports = class Trezza extends Plugin {
       if (id===testId) guard(testName && job.op==='test' && job.name===testName)
       else guard(job.op!=='test' && job.name!==testName && digest===await hash(row[ctx]))
       guard(!this.stopped)
-      const [next,message]=await this.execute(id,job,row[status],base,table)
+      const [next,entry]=await this.execute(id,job,row[status],base,table)
+      const previous=row[result]??''
+      guard(typeof previous==='string')
+      const message=!previous ? entry :
+        previous.split(/\r?\n/).includes(entry) ? previous : previous+'\n'+entry
+      guard(message.length<=100000)
       if (row[status]===next && row[result]===message) {new Notice('TREZZA · Sem alteração na nota.');return}
       await delay(300)
       const current=await api('Releitura')
