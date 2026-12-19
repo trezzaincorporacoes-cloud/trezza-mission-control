@@ -1,6 +1,6 @@
 # TREZZA Mission Control
 
-Plugin para Obsidian no iOS 1.11.4 ou posterior. No BRAT, instale ou atualize para 0.2.2 e habilite o plugin.
+Plugin para Obsidian no iOS 1.11.4 ou posterior. No BRAT, instale ou atualize para 0.2.3 e habilite o plugin.
 
 ## Conectar
 
@@ -22,3 +22,9 @@ Após configuração, o plugin consulta o registro autorizado ao abrir o cofre, 
 Depois de consultar a missão, toque em **Ver diagnóstico** nas configurações ou execute **Ver diagnóstico do Airtable**. A última falha fica apenas em memória durante a sessão e é limpa ao confirmar uma escrita ou desconectar. O painel distingue o teste de conexão, a leitura inicial, a releitura de segurança e o envio dos campos alterados.
 
 HTTP 403 indica que a solicitação foi recusada. O método e a etapa mostram qual operação falhou. O diagnóstico exibe somente códigos e mensagens reconhecidos, sem o corpo bruto, cabeçalhos, conteúdo de notas ou identificadores. Não compartilhe a tela de configuração ou tokens. Se a escrita falhar depois da criação local, mantenha a nota e use o mesmo comando para conferir a missão novamente.
+
+## Isolar uma recusa de escrita (0.2.3)
+
+Execute **Testar escrita por campo** e toque em **Executar teste**. Só funciona com a missão de teste configurada e em andamento ou pendente. Não execute enquanto alguém edita a missão. Nenhum arquivo do cofre é acessado pelo teste. A rotina consulta o registro, tenta consultar o perfil da base com a autorização existente, reenvia separadamente os valores atuais de Status e Resultado e confere o registro. São até sete requisições, incluindo dois PATCH reais. Podem gerar histórico ou automações. O Airtable não oferece transação entre a releitura e a escrita.
+
+O destino é uma impressão abreviada do caminho da API, sem exibir os identificadores. O perfil pode ficar indisponível se a leitura dos metadados não estiver autorizada ou a base não aparecer na primeira página. Isso não impede o teste e não exige novos escopos. Uma recusa isolada aponta o campo a conferir. Se ambos forem recusados, verificar a permissão do titular na base e as regras de edição dos campos. HTTP 200 para o mesmo valor não garante autorização para alterar o conteúdo. O teste não marca a missão como concluída.

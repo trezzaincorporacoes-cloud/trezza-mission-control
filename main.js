@@ -61,17 +61,19 @@ class ConnectionError extends Error {
       429:'Limite do Airtable atingido. Aguarde antes de tentar novamente.'
     })[code] || 'Operação não confirmada. Consulte o diagnóstico.'
     super(method+' · '+label+' · '+stage+'. '+hint)
+    this.code=code
+    this.detail=response?safeResponse(response):'Sem resposta HTTP'
     this.report=[this.message,fields?'Campos enviados: '+Object.keys(fields).join(', '):'',
       response?safeResponse(response):'Falha de transporte. Não há código HTTP disponível.',
       stage==='Escrita'||stage==='Releitura'?'Etapa local concluída. A confirmação no Airtable está pendente.':''
     ].filter(Boolean).join('\n')
   }
 }
-async function airtable(base,table,id,token,fields,stage='Teste de conexão') {
+async function airtable(base,table,id,token,fields,stage='Teste de conexão',sameValueProbe=false) {
   const method=fields?'PATCH':'GET'
   if (fields) {
     guard(Object.keys(fields).length>0 && Object.keys(fields).every(k=>k===status || k===result))
-    if (status in fields) guard(['Em execução','Aguardando aprovação'].includes(fields[status]))
+    if (status in fields) guard(sameValueProbe?allowed.has(fields[status]):['Em execução','Aguardando aprovação'].includes(fields[status]))
     if (result in fields) guard(typeof fields[result]==='string')
   }
   let r
@@ -86,6 +88,99 @@ async function airtable(base,table,id,token,fields,stage='Teste de conexão') {
   if (r.status!==200) throw new ConnectionError(r,stage,fields)
   guard(r.json.id===id && r.json.fields)
   return r.json.fields
+}
+
+// Teste explícito da missão de homologação. Nunca lê ou modifica arquivos do cofre.
+async function roleFor(base,token) {
+  try {
+    const response=await requestUrl({url:endpoint+'meta/bases',method:'GET',throw:false,
+      headers:{Authorization:'Bearer '+token,Accept:'application/json'}})
+    if (response.status!==200) return 'indisponível (metadados HTTP '+response.status+')'
+    const role=response.json.bases.find(item=>item.id===base)?.permissionLevel
+    if (['none','read','comment','edit','create','owner'].includes(role)) return role
+  } catch {}
+  return 'indisponível'
+}
+
+async function probe(plugin) {
+  if (plugin.busy || plugin.configuring || plugin.stopped) return 'Aguarde o fim da consulta.'
+  plugin.busy=true
+  const lines=[]
+  try {
+    const secrets=plugin.app.secretStorage
+    const target=secrets.getSecret('trezza-destino')
+    const token=secrets.getSecret('trezza-airtable')
+    const name=secrets.getSecret('trezza-nota')
+    const match=destination.exec((target||'').trim())
+    guard(match && token && validName(name) && !secrets.getSecret('trezza-missao'))
+    const [,base,table,id]=match
+    const fingerprint=(await hash([base,table,id].join('/'))).slice(0,12)
+    lines.push('Destino: '+fingerprint)
+    const unchanged=()=>{
+      guard(!plugin.stopped && target===secrets.getSecret('trezza-destino') &&
+        token===secrets.getSecret('trezza-airtable') && !secrets.getSecret('trezza-missao'))
+    }
+    const read=()=>{
+      unchanged()
+      return airtable(base,table,id,token,undefined,'Leitura do teste')
+    }
+    const first=await read()
+    const job=JSON.parse(first[ctx])
+    guard(first.Origem==='ChatGPT' && first.Responsável==='Tecnologia' &&
+      job.protocol==='trezza-notes-v1' && job.op==='test' && job.name===name &&
+      allowed.has(first[status]) && typeof first[result]==='string' && first[result].trim())
+    lines.push('GET registro: HTTP 200')
+    lines.push('Perfil na base: '+await roleFor(base,token))
+    const verify=row=>{
+      unchanged()
+      for (const key of [ctx,status,result,'Origem','Responsável']) guard(row[key]===first[key])
+    }
+    const codes=[]
+    for (const field of [status,result]) {
+      await delay(550)
+      const row=await read()
+      verify(row)
+      try {
+        const response=await airtable(base,table,id,token,{[field]:row[field]},'Teste '+field,true)
+        verify(response)
+        codes.push(200)
+        lines.push('PATCH '+field+': HTTP 200')
+      } catch(e) {
+        if (!(e instanceof ConnectionError) || e.code!==403) throw e
+        codes.push(e.code)
+        lines.push('PATCH '+field+': HTTP 403 · '+e.detail)
+      }
+    }
+    await delay(550)
+    verify(await read())
+    lines.push('Releitura: valores preservados.')
+    if (codes[0]!==codes[1]) lines.push('Recusa isolada em '+(codes[0]===403?status:result)+'.')
+    else if (codes[0]===403) lines.push('Ambos recusados. Verificar acesso comum de edição e regras dos dois campos.')
+    else lines.push('Valores atuais aceitos. Isto não comprova permissão para mudar valores.')
+  } catch (e) {
+    lines.push(e instanceof ConnectionError?e.report:'Teste interrompido. Verifique a missão selecionada, o estado e possíveis edições simultâneas.')
+  } finally {plugin.busy=false}
+  plugin.lastReport=lines.join('\n')
+  return plugin.lastReport
+}
+
+class ProbeModal extends Modal {
+  constructor(plugin) {super(plugin.app);this.owner=plugin}
+  onOpen() {
+    const box=this.contentEl.createDiv({cls:'trezza-connect'})
+    box.createEl('h3',{text:'Testar escrita por campo'})
+    const info=box.createEl('p',{cls:'trezza-report',attr:{role:'status'}})
+    info.textContent='Consulta o perfil se disponível e reenvia Status e Resultado separadamente com os valores atuais da missão de teste. Pode gerar histórico e automações no Airtable. Não edite a missão durante o teste. A nota não será acessada.'
+    const button=box.createEl('button',{text:'Executar teste',cls:'mod-cta'})
+    button.onclick=async()=>{
+      if(button.disabled) return
+      button.disabled=true
+      info.textContent='Verificando o Airtable…'
+      info.textContent=await probe(this.owner)
+      button.textContent='Teste encerrado'
+    }
+  }
+  onClose() {this.contentEl.empty()}
 }
 
 class DiagnosticModal extends Modal {
@@ -125,11 +220,13 @@ function renderSettings(container,plugin) {
   const clear=box.createEl('button',{text:'Desconectar'})
   const diagnostic=box.createEl('button',{text:'Ver diagnóstico'})
   diagnostic.onclick=()=>new DiagnosticModal(plugin).open()
+  const checkAccess=box.createEl('button',{text:'Testar escrita por campo'})
+  checkAccess.onclick=()=>new ProbeModal(plugin).open()
   let closed=false, pending=false, dirty=false
   function refresh() {
     target.disabled=token.disabled=save.disabled=pending
     clear.disabled=pending || !(existing() || saved())
-    run.disabled=pending || dirty || !existing() || !saved()
+    checkAccess.disabled=run.disabled=pending || dirty || !existing() || !saved()
   }
   target.oninput=token.oninput=()=>{dirty=true;refresh()}
   refresh()
@@ -209,6 +306,7 @@ class ConnectionModal extends Modal {
 module.exports = class Trezza extends Plugin {
   onload() {
     this.stopped=false
+    this.addCommand({id:'probe',name:'Testar escrita por campo',callback:()=>new ProbeModal(this).open()})
     this.addCommand({id:'diagnostic',name:'Ver diagnóstico do Airtable',callback:()=>new DiagnosticModal(this).open()})
     this.addSettingTab(new ConnectionTab(this))
     this.addCommand({id:'configure',name:'Configurar Airtable',callback:()=>new ConnectionModal(this).open()})
