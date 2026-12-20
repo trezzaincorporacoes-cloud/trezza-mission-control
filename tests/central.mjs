@@ -32,7 +32,7 @@ function fixture(){
  f.start=()=>{
    const app=new mod.exports()
    app.app={vault,secretStorage:{getSecret:k=>store.get(k),setSecret:(k,v)=>store.set(k,v)},workspace:{onLayoutReady:cb=>{f.ready=cb}}}
-   app.addSettingTab=app.addCommand=()=>{}
+   app.addCommand=()=>{};app.addSettingTab=tab=>{f.tab=tab}
    app.registerObsidianProtocolHandler=(name,fn)=>{f.callback=fn}
    app.onload()
    return app
@@ -87,3 +87,30 @@ test('não recria nota ausente ou desconhecida',async()=>{
  assert.ok(f.calls.every(x=>x.method==='GET'))
 })
 export {fixture}
+test('mantém a autorização iniciada e só permite conferir depois do vínculo',async()=>{
+ const f=fixture()
+ const elements=[]
+ const box={empty(){elements.length=0},createDiv(){return box},createEl(tag,attrs){
+   const e={tag,createEl:box.createEl,textContent:attrs?.text,removeAttribute(k){delete this[k]}}
+   elements.push(e)
+   return e
+ }}
+ const pending='b'.repeat(64)
+ f.store.set('trezza-api-pending',pending)
+ f.tab.containerEl=box
+ await f.tab.display()
+ const link=elements.find(e=>e.tag==='a')
+ const run=elements.find(e=>e.textContent==='Conferir retorno')
+ assert.equal(link.href,'https://trezza-os.vercel.app/api/obsidian/pair#'+sha(pending))
+ assert.equal(link.hidden,false)
+ assert.equal(run.hidden,true)
+ await f.app.central()
+ assert.equal(f.calls.length,0)
+ assert.equal(link.href,'https://trezza-os.vercel.app/api/obsidian/pair#'+sha(pending))
+ assert.equal(run.hidden,true)
+ await f.seed()
+ await f.callback({ticket,challenge:sha(pending)})
+ assert.equal(link.hidden,true)
+ assert.equal(run.hidden,false)
+ assert.equal(f.state.state,'Aguardando aprovação')
+})

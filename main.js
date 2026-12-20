@@ -344,32 +344,74 @@ class CentralTab extends PluginSettingTab {
     box.empty()
     box.createEl('h3',{text:'TREZZA OS · API central'})
     if(!Platform.isIosApp || !secrets){box.createEl('p',{text:'Use o Obsidian atualizado no iPhone.'});return}
-    const info=box.createEl('p',{text:p.centralStatus || (secrets.getSecret(pairedKey)?'Dispositivo vinculado.':'Conecte este iPhone para confirmar a nota de teste.')})
-    box.createEl('p',{text:'Ao conectar, autorize a conferência da nota de teste. Se necessário, o plugin fará uma cópia antes de acrescentar um retorno. Apenas o código de teste será enviado.'})
-    const begin=box.createEl('button',{text:'Conectar ao TREZZA OS',cls:'mod-cta'})
-    begin.onclick=async()=>{
-      if(p.busy || p.stopped)return
+    const controls=box.createDiv({cls:'trezza-connect'})
+    const info=controls.createEl('p',{attr:{role:'status','aria-live':'polite'}})
+    const code=controls.createEl('strong')
+    const link=controls.createEl('a',{cls:'external-link trezza-pair',text:'Abrir painel e autorizar',attr:{target:'_blank',rel:'noopener noreferrer'}})
+    const fallback=controls.createEl('details')
+    fallback.createEl('summary',{text:'O painel não abriu?'})
+    const copy=fallback.createEl('button',{text:'Copiar link para o Safari'})
+    const hint=fallback.createEl('p',{text:'Use somente no Safari deste iPhone. Não compartilhe o link.'})
+    copy.onclick=async()=>{
+      if(p.stopped || p.busy || link.hidden || !link.href)return
       try{
-        const secret=encodeHex(crypto.getRandomValues(new Uint8Array(32)))
-        const challenge=await hash(secret)
-        secrets.setSecret(pendingKey,secret)
-        guard(secrets.getSecret(pendingKey)===secret)
-        info.textContent='Confira no painel o identificador '+challenge.slice(0,8)
-        window.open(centralURL+'/pair#'+challenge,'_blank','noopener,noreferrer')
-      }catch{info.textContent='Falha ao iniciar a conexão.'}
+        await navigator.clipboard.writeText(link.href)
+        hint.textContent='Cole na barra de endereço do Safari deste iPhone. Não compartilhe o link.'
+      }catch{hint.textContent='Mantenha o link de autorização pressionado para abrir no navegador.'}
     }
-    const run=box.createEl('button',{text:'Conferir retorno'})
-    run.onclick=async()=>{await p.central(); info.textContent=p.centralStatus||'Aguarde.'}
-    const clear=box.createEl('button',{text:'Desvincular deste iPhone'})
+    const run=controls.createEl('button',{text:'Conferir retorno'})
+    const help=controls.createEl('p')
+    const clear=controls.createEl('button',{text:'Desvincular deste iPhone'})
+    let generation=0
+    const update=async()=>{
+      const current=++generation
+      fallback.hidden=link.hidden=run.hidden=code.hidden=clear.hidden=true
+      link.removeAttribute('href')
+      const device=secrets.getSecret(pairedKey)
+      const active=device && Number(device.split('.')[1])>Date.now() && !p.reauthorize
+      info.textContent=p.centralStatus || (active?'Dispositivo vinculado.':'Aguardando autorização do painel.')
+      help.textContent=''
+      if(active){
+        clear.hidden=run.hidden=false
+        run.disabled=clear.disabled=p.busy
+        return
+      }
+      try{
+        const pending=secrets.getSecret(pendingKey)
+        const secret=pending||encodeHex(crypto.getRandomValues(new Uint8Array(32)))
+        guard(/^[a-f0-9]{64}$/.test(secret))
+        const challenge=await hash(secret)
+        if(current!==generation || p.refreshCentral!==update || p.stopped)return
+        // Prepare the native link before the tap. Keep the verifier in SecretStorage.
+        if(!pending && !secrets.getSecret(pendingKey))secrets.setSecret(pendingKey,secret)
+        guard(secrets.getSecret(pendingKey)===secret)
+        code.textContent='Identificador · '+challenge.slice(0,8)
+        help.textContent='Confira o identificador no painel. Autorize este iPhone e volte ao Obsidian. A nota original terá uma cópia antes de qualquer acréscimo. Só o código de teste será enviado.'
+        link.href=centralURL+'/pair#'+challenge
+        fallback.hidden=link.hidden=code.hidden=false
+        clear.hidden=!device
+      }catch{info.textContent='Não foi possível preparar a autorização local.'}
+    }
+    link.onclick=event=>{
+      if(p.stopped || p.busy || link.hidden || !secrets.getSecret(pendingKey))event.preventDefault()
+    }
+    run.onclick=()=>p.central()
     clear.onclick=()=>{
       if(p.busy)return
       secrets.setSecret(pairedKey,'')
       secrets.setSecret(pendingKey,'')
-      info.textContent=p.centralStatus='Dispositivo desvinculado.'
+      p.centralStatus='Dispositivo desvinculado.'
+      p.reauthorize=false
+      generation++
+      box.empty()
+      box.createEl('p',{text:'Dispositivo desvinculado. Reabra os ajustes para conectar.'})
+      this.hide()
     }
     p.statusBox=info
+    p.refreshCentral=update
+    return update()
   }
-  hide(){this.owner.statusBox=null}
+  hide(){this.owner.statusBox=null;this.owner.refreshCentral=null}
 }
 async function remote(device,data){
   guard(/^[a-f0-9]{64}\.\d{13}\.[a-f0-9]{64}$/.test(device))
@@ -414,8 +456,9 @@ module.exports = class Trezza extends Plugin {
     }
     try{
       const device=candidate||secrets.getSecret(pairedKey)
-      if(!device)return tell('Conecte ao TREZZA OS nas configurações.')
+      if(!device)return tell('Aguardando autorização. Abra o painel pelo link nos ajustes do plugin.')
       const mission=await remote(device)
+      this.reauthorize=false
       guard(!this.stopped && !secrets.getSecret('trezza-missao'))
       if(candidate){
         guard(secrets.getSecret(pendingKey)===device.split('.')[0])
@@ -435,10 +478,11 @@ module.exports = class Trezza extends Plugin {
       guard(verified.state===state && verified.revision===saved.revision)
       tell('Retorno confirmado pelo servidor. Aguardando aprovação.')
     }catch(e){
+      if(e.message==='HTTP 401')this.reauthorize=true
       tell(e.message==='HTTP 401'?'Autorização vencida ou inválida. Reconecte ao TREZZA OS.':
         e.message==='HTTP 409'?'Missão alterada. Confirmação suspensa.':
         'Confirmação pendente. Confira a conexão e a nota original.')
-    }finally{this.busy=false}
+    }finally{this.busy=false;await this.refreshCentral?.()}
   }
   legacyLoad() {
     this.stopped=false

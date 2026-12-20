@@ -5,3 +5,5 @@
 .trezza-connect p { margin:0; color:var(--text-muted); overflow-wrap:anywhere; }
 .trezza-connect [role=status] { color:var(--text-normal); }
 .trezza-report { white-space:pre-line; overflow-wrap:anywhere; user-select:text; -webkit-user-select:text; }
+.trezza-connect .trezza-pair:not([hidden]) { display:block; padding:14px; text-align:center; border-radius:10px; color:var(--text-on-accent); background:var(--interactive-accent); text-decoration:none; }
+.trezza-connect [hidden] { display:none !important; }
