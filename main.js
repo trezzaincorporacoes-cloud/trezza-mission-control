@@ -337,11 +337,92 @@ const centralURL='https://trezza-os.vercel.app/api/obsidian'
 const pairedKey='trezza-api-device'
 const pendingKey='trezza-api-pending'
 const encodeHex=bytes=>Array.from(bytes,x=>x.toString(16).padStart(2,'0')).join('')
+const queueDevice='trezza-queue-device'
+const queuePending='trezza-queue-pending'
+const queuePlatform=()=>Platform.isIosApp?'ios':Platform.isDesktopApp?'desktop':null
+async function renderQueue(p,box){
+  const secrets=p.app.secretStorage
+  const section=box.createDiv({cls:'trezza-connect'})
+  section.createEl('h3',{text:'Fila de missões · 0.4.0'})
+  const info=section.createEl('p',{attr:{role:'status'}})
+  p.queueInfo=info
+  const saved=secrets.getSecret(queueDevice)
+  info.textContent=p.queueStatus||'Autorize o iPhone primeiro. No computador, abra o mesmo cofre após o Sync.'
+  const connected=saved && Number(saved.split('.')[1])>Date.now() && !p.queueExpired
+  if(connected){
+    const run=section.createEl('button',{text:'Consultar próxima missão'})
+    run.onclick=()=>p.processQueue()
+    const clear=section.createEl('button',{text:'Desvincular fila deste dispositivo'})
+    clear.onclick=()=>{
+      if(p.busy)return
+      secrets.setSecret(queueDevice,'')
+      secrets.setSecret(queuePending,'')
+      p.queueStatus='Fila desvinculada.'
+      p.queueTab?.display()
+    }
+    return
+  }
+  try{
+    const secret=secrets.getSecret(queuePending)||encodeHex(crypto.getRandomValues(new Uint8Array(32)))
+    guard(/^[0-9a-f]{64}$/.test(secret))
+    const challenge=await hash(secret)
+    if(p.stopped||p.queueInfo!==info)return
+    if(!secrets.getSecret(queuePending))secrets.setSecret(queuePending,secret)
+    guard(secrets.getSecret(queuePending)===secret)
+    section.createEl('strong',{text:'Fila · '+challenge.slice(0,8)})
+    const link=section.createEl('a',{text:'Autorizar fila de missões',cls:'external-link trezza-pair',
+       attr:{target:'_blank',rel:'noopener noreferrer'}})
+    link.href=centralURL+'/pair#queue-'+challenge
+    section.createEl('p',{text:'Confira o identificador no painel. A fila cria referências no iPhone e compara a nota de teste sem transmitir seu texto.'})
+    const copy=section.createEl('button',{text:'Copiar link da fila para o navegador'})
+    copy.onclick=async()=>{
+      try{await navigator.clipboard.writeText(link.href);info.textContent='Abra no navegador deste dispositivo. Não compartilhe o link.'}
+      catch{info.textContent='Abra o link de autorização acima.'}
+    }
+  }catch{info.textContent='Não foi possível preparar a autorização da fila.'}
+}
+async function queueRequest(device,payload){
+  const response=await requestUrl({url:centralURL,throw:false,method:payload?'POST':'GET',
+    headers:{Authorization:'Bearer '+device,'X-Trezza-Queue':'v2','X-Trezza-Platform':queuePlatform(),
+      ...(payload?{'Content-Type':'application/json'}:{})},
+    ...(payload?{body:JSON.stringify(payload),contentType:'application/json'}:{})})
+  if(response.status!==200)throw Error('HTTP '+response.status)
+  return response.json
+}
+async function localProof(p,job,check){
+  const v=p.app.vault
+  guard(/^rec[a-zA-Z0-9]{14}$/.test(job.id)&&/^[a-f0-9]{64}$/.test(job.marker)&&/^[a-f0-9]{64}$/.test(job.revision))
+  const marker='<!-- trezza:'+job.marker+' -->'
+  if(job.op==='sync'){
+    const path=dir+'/TESTE — Integração TREZZA OS.md'
+    const file=v.getAbstractFileByPath(path)
+    guard(file instanceof TFile && file.path===path && file.stat.size<=131072)
+    const text=await v.read(file)
+    guard(text.startsWith(marker+'\n') && [...text.matchAll(/^RETORNO: [A-Z0-9]{8}\r?$/gm)].length===1)
+    return hash(text)
+  }
+  guard(job.op==='reference'&&Platform.isIosApp&&await hash(job.id)===job.marker)
+  guard(/^https:\/\/airtable\.com\/app\w{14}\/tbl\w{14}\/rec\w{14}$/.test(job.link))
+  const path=dir+'/Missão '+job.marker.slice(0,20)+'.md'
+  const body=marker+'\n# Mission Control\n\n[Abrir missão no Airtable]('+job.link+')\n'
+  check()
+  if(!v.getAbstractFileByPath(dir))await v.createFolder(dir)
+  check()
+  const file=v.getAbstractFileByPath(path)||await v.create(path,body)
+  guard(file instanceof TFile&&file.path===path&&await v.read(file)===body)
+  return hash(body)
+}
+
 class CentralTab extends PluginSettingTab {
   constructor(plugin){super(plugin.app,plugin);this.owner=plugin}
   display(){
     const p=this.owner, box=this.containerEl, secrets=p.app.secretStorage
     box.empty()
+    if(queuePlatform() && secrets){
+      p.queueTab=this
+      renderQueue(p,box)
+      if(!Platform.isIosApp)return
+    }
     box.createEl('h3',{text:'TREZZA OS · API central'})
     if(!Platform.isIosApp || !secrets){box.createEl('p',{text:'Use o Obsidian atualizado no iPhone.'});return}
     const controls=box.createDiv({cls:'trezza-connect'})
@@ -411,7 +492,7 @@ class CentralTab extends PluginSettingTab {
     p.refreshCentral=update
     return update()
   }
-  hide(){this.owner.statusBox=null;this.owner.refreshCentral=null}
+  hide(){this.owner.queueInfo=null;this.owner.queueTab=null;this.owner.statusBox=null;this.owner.refreshCentral=null}
 }
 async function remote(device,data){
   guard(/^[a-f0-9]{64}\.\d{13}\.[a-f0-9]{64}$/.test(device))
@@ -430,8 +511,22 @@ module.exports = class Trezza extends Plugin {
   onload(){
     this.stopped=false
     this.addSettingTab(new CentralTab(this))
-    if(!Platform.isIosApp || !this.app.secretStorage)return
+    if(!queuePlatform() || !this.app.secretStorage)return
     const secrets=this.app.secretStorage
+    this.registerObsidianProtocolHandler('trezza-queue',async params=>{
+      try{
+        const secret=secrets.getSecret(queuePending)
+        guard(!this.stopped && !this.busy && secret && params.challenge===await hash(secret))
+        guard(/^\d{13}\.[a-f0-9]{64}$/.test(params.ticket))
+        await this.processQueue(secret+'.'+params.ticket)
+      }catch{new Notice('TREZZA · Autorização da fila inválida.')}
+    })
+    this.addCommand({id:'queue',name:'Consultar próxima missão',callback:()=>this.processQueue()})
+    this.app.workspace.onLayoutReady(()=>{
+      if(secrets.getSecret(queueDevice))this.processQueue()
+      else if(Platform.isIosApp && !this.stopped && secrets.getSecret(pairedKey))this.central()
+    })
+    if(!Platform.isIosApp)return
     this.registerObsidianProtocolHandler('trezza-pair',async params=>{
       try{
         const secret=secrets.getSecret(pendingKey)
@@ -441,9 +536,39 @@ module.exports = class Trezza extends Plugin {
       }catch{new Notice('TREZZA · Autorização inválida ou vencida.')}
     })
     this.addCommand({id:'check',name:'Consultar missão autorizada',callback:()=>this.central()})
-    this.app.workspace.onLayoutReady(()=>{
-      if(!this.stopped && secrets.getSecret(pairedKey))this.central()
-    })
+  }
+  async processQueue(candidate){
+    if(this.stopped||this.busy||!queuePlatform())return
+    const secrets=this.app.secretStorage
+    const device=candidate||secrets.getSecret(queueDevice)
+    if(!device)return
+    this.busy=true
+    const tell=s=>{this.queueStatus=s;if(this.queueInfo)this.queueInfo.textContent=s;if(candidate||this.queueInfo)new Notice('TREZZA · '+s)}
+    try{
+      const job=await queueRequest(device)
+      guard(!this.stopped)
+      if(candidate){
+        guard(secrets.getSecret(queuePending)===device.split('.')[0])
+        secrets.setSecret(queueDevice,device)
+        guard(secrets.getSecret(queueDevice)===device)
+        secrets.setSecret(queuePending,'')
+        this.queueExpired=false
+      }
+      if(job.idle===true)return tell('Fila vinculada. Sem missão disponível neste dispositivo.')
+      const check=()=>guard(!this.stopped&&secrets.getSecret(queueDevice)===device)
+      check()
+      const digest=await localProof(this,job,check)
+      check()
+      const saved=await queueRequest(device,{id:job.id,revision:job.revision,digest})
+      guard(['Em execução','Aguardando aprovação'].includes(saved.state))
+      tell(saved.state==='Em execução'?'Nota conferida no iPhone. Aguardando leitura no computador.':'Evidência registrada. Aguardando aprovação.')
+    }catch(e){
+      if(e.message==='HTTP 401')this.queueExpired=true
+      tell(this.queueExpired?'Autorize a fila novamente.':e.message==='HTTP 409'?'Divergência de versão ou de nota. Nenhum arquivo substituído.':'Fila pendente. Aguarde a sincronização do cofre e confira a conexão.')
+    }finally{
+      this.busy=false
+      if(candidate||this.queueExpired)this.queueTab?.display()
+    }
   }
   async central(candidate){
     if(this.stopped||this.busy||!Platform.isIosApp)return

@@ -4,9 +4,9 @@ import {readFileSync} from 'node:fs'
 import {createHash} from 'node:crypto'
 const src=readFileSync(new URL('../main.js',import.meta.url),'utf8')
 const sha=s=>createHash('sha256').update(s).digest('hex')
-class TFile{constructor(path,text){Object.assign(this,{path,text})}}
+class TFile{constructor(path,text){Object.assign(this,{path,text,stat:{size:text.length}})}}
 const ticket=(Date.now()+60000)+'.'+'c'.repeat(64)
-function fixture(){
+function fixture(desktop=false){
  const files=new Map(),store=new Map(),calls=[]
  const marker=sha('sample')
  const name='Teste.md',path='TREZZA Agentes/'+name
@@ -15,7 +15,7 @@ function fixture(){
  const vault={getAbstractFileByPath:k=>files.get(k),createFolder:k=>files.set(k,{}),
    create:async(p,t)=>{assert.ok(!files.has(p));const file=new TFile(p,t);files.set(p,file);return file},
    read:async file=>file.text,process:async(file,fn)=>{file.text=fn(file.text)}}
- const sdk={Plugin:class{},PluginSettingTab:class{},Modal:class{},Notice:class{},TFile,Platform:{isIosApp:true},
+ const sdk={Plugin:class{},PluginSettingTab:class{},Modal:class{},Notice:class{},TFile,Platform:{isIosApp:!desktop,isDesktopApp:desktop},
   requestUrl:async req=>{
    calls.push(req)
    if(f.transport)return f.transport(req)
@@ -33,7 +33,7 @@ function fixture(){
    const app=new mod.exports()
    app.app={vault,secretStorage:{getSecret:k=>store.get(k),setSecret:(k,v)=>store.set(k,v)},workspace:{onLayoutReady:cb=>{f.ready=cb}}}
    app.addCommand=()=>{};app.addSettingTab=tab=>{f.tab=tab}
-   app.registerObsidianProtocolHandler=(name,fn)=>{f.callback=fn}
+   app.registerObsidianProtocolHandler=(name,fn)=>{if(name==='trezza-queue')f.queue=fn;else f.callback=fn}
    app.onload()
    return app
  }
