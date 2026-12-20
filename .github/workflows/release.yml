@@ -1,7 +1,7 @@
-name: Verify and publish 0.2.4
+name: Verify and publish 0.3.0
 on:
   push:
-    branches: [release-tools-0.2.4]
+    branches: [release-tools-0.3.0]
 permissions:
   contents: write
 jobs:
@@ -12,18 +12,18 @@ jobs:
       - name: Verify tag and release files
         run: |
           set -eu
-          git clone -q --branch 0.2.4 --depth 1 https://github.com/trezzaincorporacoes-cloud/trezza-mission-control.git plugin
+          git clone -q --branch 0.3.0 --depth 1 https://github.com/trezzaincorporacoes-cloud/trezza-mission-control.git plugin
           cd plugin
-          test "$(git rev-parse HEAD)" = e939adc78a693b8408e173244417a7b46e182e2b
+          test "$(git rev-parse HEAD)" = b949dd8d520940c54fe66e2a072b8def9525e378
           node --check main.js
-          test "$(jq -r .version manifest.json)" = 0.2.4
+          test "$(jq -r .version manifest.json)" = 0.3.0
       - name: Publish verified files only
         working-directory: plugin
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -eu
-          test "$(gh api repos/trezzaincorporacoes-cloud/trezza-mission-control/releases/489156643 --jq .draft)" = true
-          gh release upload 0.2.4 main.js manifest.json styles.css
-          test "$(gh release view 0.2.4 --json assets --jq '.assets | length')" = 3
-          gh release edit 0.2.4 --draft=false --latest
+          test "$(gh api repos/trezzaincorporacoes-cloud/trezza-mission-control/releases/490090689 --jq .draft)" = true
+          gh release upload 0.3.0 main.js manifest.json styles.css
+          test "$(gh release view 0.3.0 --json assets --jq '.assets | length')" = 3
+          gh release edit 0.3.0 --draft=false --latest
