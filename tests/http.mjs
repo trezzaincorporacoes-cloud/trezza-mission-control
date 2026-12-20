@@ -26,7 +26,7 @@ function fixture(transport) {
     read:async f=>f.text,process:async(f,fn)=>{f.text=fn(f.text)}}}
   app.registerDomEvent=app.registerEvent=app.addCommand=()=>{}
   app.addSettingTab=()=>{}
-  app.onload()
+  app.legacyLoad()
   return {app,id,row,files,path:'TREZZA Agentes/'+name}
 }
 import {createServer} from 'node:http'

@@ -333,8 +333,114 @@ class ConnectionModal extends Modal {
   onClose() {this.cleanup?.();this.contentEl.empty()}
 }
 
+const centralURL='https://trezza-os.vercel.app/api/obsidian'
+const pairedKey='trezza-api-device'
+const pendingKey='trezza-api-pending'
+const encodeHex=bytes=>Array.from(bytes,x=>x.toString(16).padStart(2,'0')).join('')
+class CentralTab extends PluginSettingTab {
+  constructor(plugin){super(plugin.app,plugin);this.owner=plugin}
+  display(){
+    const p=this.owner, box=this.containerEl, secrets=p.app.secretStorage
+    box.empty()
+    box.createEl('h3',{text:'TREZZA OS · API central'})
+    if(!Platform.isIosApp || !secrets){box.createEl('p',{text:'Use o Obsidian atualizado no iPhone.'});return}
+    const info=box.createEl('p',{text:p.centralStatus || (secrets.getSecret(pairedKey)?'Dispositivo vinculado.':'Conecte este iPhone para confirmar a nota de teste.')})
+    box.createEl('p',{text:'Ao conectar, autorize a conferência da nota de teste. Se necessário, o plugin fará uma cópia antes de acrescentar um retorno. Apenas o código de teste será enviado.'})
+    const begin=box.createEl('button',{text:'Conectar ao TREZZA OS',cls:'mod-cta'})
+    begin.onclick=async()=>{
+      if(p.busy || p.stopped)return
+      try{
+        const secret=encodeHex(crypto.getRandomValues(new Uint8Array(32)))
+        const challenge=await hash(secret)
+        secrets.setSecret(pendingKey,secret)
+        guard(secrets.getSecret(pendingKey)===secret)
+        info.textContent='Confira no painel o identificador '+challenge.slice(0,8)
+        window.open(centralURL+'/pair#'+challenge,'_blank','noopener,noreferrer')
+      }catch{info.textContent='Falha ao iniciar a conexão.'}
+    }
+    const run=box.createEl('button',{text:'Conferir retorno'})
+    run.onclick=async()=>{await p.central(); info.textContent=p.centralStatus||'Aguarde.'}
+    const clear=box.createEl('button',{text:'Desvincular deste iPhone'})
+    clear.onclick=()=>{
+      if(p.busy)return
+      secrets.setSecret(pairedKey,'')
+      secrets.setSecret(pendingKey,'')
+      info.textContent=p.centralStatus='Dispositivo desvinculado.'
+    }
+    p.statusBox=info
+  }
+  hide(){this.owner.statusBox=null}
+}
+async function remote(device,data){
+  guard(/^[a-f0-9]{64}\.\d{13}\.[a-f0-9]{64}$/.test(device))
+  const res=await requestUrl({url:centralURL,method:data?'POST':'GET',throw:false,
+    headers:{Authorization:'Bearer '+device,Accept:'application/json',
+      ...(data?{'Content-Type':'application/json','X-Trezza-Operation':'v1'}:{})},
+    ...(data?{contentType:'application/json',body:JSON.stringify(data)}:{})})
+  if(res.status!==200)throw Error('HTTP '+res.status)
+  const row=res.json
+  guard(row.operation==='test' && validName(row.name) && /^[a-f0-9]{64}$/.test(row.marker) &&
+    /^[a-f0-9]{64}$/.test(row.revision))
+  return row
+}
+
 module.exports = class Trezza extends Plugin {
-  onload() {
+  onload(){
+    this.stopped=false
+    this.addSettingTab(new CentralTab(this))
+    if(!Platform.isIosApp || !this.app.secretStorage)return
+    const secrets=this.app.secretStorage
+    this.registerObsidianProtocolHandler('trezza-pair',async params=>{
+      try{
+        const secret=secrets.getSecret(pendingKey)
+        guard(!this.stopped && !this.busy && secret && params.challenge===await hash(secret))
+        guard(/^\d{13}\.[a-f0-9]{64}$/.test(params.ticket))
+        await this.central(secret+'.'+params.ticket)
+      }catch{new Notice('TREZZA · Autorização inválida ou vencida.')}
+    })
+    this.addCommand({id:'check',name:'Consultar missão autorizada',callback:()=>this.central()})
+    this.app.workspace.onLayoutReady(()=>{
+      if(!this.stopped && secrets.getSecret(pairedKey))this.central()
+    })
+  }
+  async central(candidate){
+    if(this.stopped||this.busy||!Platform.isIosApp)return
+    this.busy=true
+    const secrets=this.app.secretStorage
+    const tell=text=>{
+      this.centralStatus=text
+      if(this.statusBox)this.statusBox.textContent=text
+      new Notice('TREZZA · '+text)
+    }
+    try{
+      const device=candidate||secrets.getSecret(pairedKey)
+      if(!device)return tell('Conecte ao TREZZA OS nas configurações.')
+      const mission=await remote(device)
+      guard(!this.stopped && !secrets.getSecret('trezza-missao'))
+      if(candidate){
+        guard(secrets.getSecret(pendingKey)===device.split('.')[0])
+        secrets.setSecret(pairedKey,device)
+        guard(secrets.getSecret(pairedKey)===device)
+        secrets.setSecret(pendingKey,'')
+      }
+      if(mission.state==='Aguardando aprovação')return tell('Missão aguardando aprovação. Nenhuma alteração local.')
+      guard(allowed.has(mission.state) && secrets.getSecret(pairedKey)===device)
+      const [state,entry]=await this.execute(null,{name:mission.name,op:'test'},mission.state,null,null,true,mission.marker)
+      const code=/iOS: ([A-Z0-9]{8})\./.exec(entry)?.[1]
+      guard(state==='Aguardando aprovação' && code && !this.stopped && secrets.getSecret(pairedKey)===device)
+      const saved=await remote(device,{operation:'receipt',code,revision:mission.revision})
+      guard(saved.state===state && !this.stopped)
+      await delay(1100)
+      const verified=await remote(device)
+      guard(verified.state===state && verified.revision===saved.revision)
+      tell('Retorno confirmado pelo servidor. Aguardando aprovação.')
+    }catch(e){
+      tell(e.message==='HTTP 401'?'Autorização vencida ou inválida. Reconecte ao TREZZA OS.':
+        e.message==='HTTP 409'?'Missão alterada. Confirmação suspensa.':
+        'Confirmação pendente. Confira a conexão e a nota original.')
+    }finally{this.busy=false}
+  }
+  legacyLoad() {
     this.stopped=false
     this.addCommand({id:'probe',name:'Testar escrita por campo',callback:()=>new ProbeModal(this).open()})
     this.addCommand({id:'diagnostic',name:'Ver diagnóstico do Airtable',callback:()=>new DiagnosticModal(this).open()})
@@ -421,11 +527,11 @@ module.exports = class Trezza extends Plugin {
       new Notice('TREZZA · Operação não confirmada. Confira a nota, a missão e o acesso.')
     } finally { this.busy=false }
   }
-  async execute(id,job,phase,base,table,qualify=false) {
+  async execute(id,job,phase,base,table,qualify=false,markerHash=null) {
     const v=this.app.vault
     guard(validName(job.name))
     const path=dir+'/'+job.name
-    const marker='<!-- trezza:'+await hash(id)+' -->'
+    const marker='<!-- trezza:'+(markerHash||await hash(id))+' -->'
     if (qualify) guard(job.op==='test' && v.getAbstractFileByPath(path) instanceof TFile)
     if (!v.getAbstractFileByPath(dir) && ['test','create'].includes(job.op)) await v.createFolder(dir)
     let file=v.getAbstractFileByPath(path)
@@ -437,7 +543,7 @@ module.exports = class Trezza extends Plugin {
       let text=await v.read(file)
       guard(text.startsWith(body))
       if (qualify && text===body) {
-        const backup=dir+'/Backup '+(await hash(id)).slice(0,20)+'.md'
+        const backup=dir+'/Backup '+(markerHash||await hash(id)).slice(0,20)+'.md'
         const copy=v.getAbstractFileByPath(backup) || await v.create(backup,text)
         guard(copy instanceof TFile && await v.read(copy)===text && !this.stopped)
         const code=Array.from(crypto.getRandomValues(new Uint8Array(4)),x=>x.toString(16).padStart(2,'0')).join('').toUpperCase()
@@ -465,7 +571,7 @@ module.exports = class Trezza extends Plugin {
     const suffix='\n'+marker+'\n[Missão](https://airtable.com/'+base+'/'+table+'/'+id+')\n'
     if (!text.endsWith(suffix)) {
       guard(!text.includes(marker) && await hash(text)===job.version)
-      const backup=dir+'/Backup '+(await hash(id)).slice(0,20)+'.md'
+      const backup=dir+'/Backup '+(markerHash||await hash(id)).slice(0,20)+'.md'
       const copy=v.getAbstractFileByPath(backup) || await v.create(backup,text)
       guard(copy instanceof TFile && await v.read(copy)===text)
       await v.process(file,old=>{guard(old===text);return old+suffix})

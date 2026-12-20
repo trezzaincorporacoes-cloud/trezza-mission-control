@@ -62,7 +62,7 @@ function fixture() {
     read:async f=>f.text,process:async(f,fn)=>{f.text=fn(f.text)}}}
   app.registerDomEvent=app.registerEvent=app.addCommand=()=>{}
   app.addSettingTab=t=>widgets.tab=t
-  app.onload()
+  app.legacyLoad()
   return {probe:()=>mod.probe(app),widgets,requests,app,id,row,job,files,writes,ready:()=>ready(),path:'TREZZA Agentes/'+name}
 }
 test('abertura no iOS simulado, retorno limitado, sem conclusão automática',async()=>{
